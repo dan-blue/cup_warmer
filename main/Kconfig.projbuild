@@ -1,0 +1,28 @@
+menu "Cup warmer temperature probe"
+
+    choice CUP_WARMER_PROBE
+        prompt "Connected probe"
+        default CUP_WARMER_PROBE_DROK
+
+        config CUP_WARMER_PROBE_DROK
+            bool "DROK test probe on GPIO1"
+
+        config CUP_WARMER_PROBE_ORIGINAL
+            bool "Original DS18B20 on GPIO8"
+    endchoice
+
+endmenu
+
+menu "Cup warmer Wi-Fi"
+    config CUP_WARMER_WIFI_SSID
+        string "Router network name (SSID)"
+        default ""
+        help
+            Enter up to 32 bytes. Leave empty for direct access only.
+
+    config CUP_WARMER_WIFI_PASSWORD
+        string "Router Wi-Fi password"
+        default ""
+        help
+            Personal Wi-Fi passphrase. Leave empty for an open network.
+endmenu

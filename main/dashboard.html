@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cup warmer</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f3ed;color:#192c28;font:16px/1.5 "DM Sans",system-ui,sans-serif;margin:0}
+main{max-width:54rem;margin:auto;padding:clamp(16px,4vw,44px)}header,.readings{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2{letter-spacing:-.04em;margin:0}h1{font-size:2.3rem}h2{font-size:1.4rem}section{background:#fffefa;border:1px solid #c8d0c8;border-radius:12px;padding:clamp(14px,3vw,28px);margin:18px 0}
+.readings{justify-content:flex-start;margin:12px 0;font-variant-numeric:tabular-nums}.cup{color:#006b67}.base{color:#ab4a14}
+canvas{width:100%;height:240px;display:block}fieldset{display:inline-grid;grid-template-columns:1fr 1fr;gap:12px;width:100%;border:0;border-top:1px solid #c8d0c8;margin:12px 0;padding:6px 0}
+legend{font-weight:bold;padding-right:10px}label{font-size:.9rem}input,select{display:block;width:100%;margin:4px 0;padding:7px;font:inherit;border:1px solid #87958e;border-radius:5px}
+button{background:#185c50;color:white;font:inherit;border:0;border-radius:6px;padding:8px 15px}button:disabled{opacity:.5}output{margin-left:10px}p{margin:6px 0;color:#4d6058}
+.chart-key{display:flex;gap:8px 16px;flex-wrap:wrap;margin:8px 0 0;font-size:.9rem}.target{color:#475569}.pwm{color:#7042a3}
+#cup-loop,#base-loop,#pwm-plot{height:160px}#graph-window{width:auto}
+</style>
+<main>
+<header><h1>Cup warmer</h1><span id="connection" role="status">Connecting…</span></header>
+<section><h2>Probe temperatures</h2>
+<label>Graph time range<select id="graph-window"><option value="0">All recent samples</option><option value="60">Last 60 seconds</option><option value="30">Last 30 seconds</option></select></label>
+<div class="readings"><strong class="cup">Cup <span id="cup">—</span></strong><strong class="base">Base <span id="base">—</span></strong><span>Estimated cup <strong id="estimate">—</strong></span><span id="heater">Waiting for probes</span></div>
+<p id="power"></p>
+<button type="button" id="power-switch" disabled>Turn on</button>
+<output id="power-message" role="status"></output>
+<canvas id="plot" role="img" aria-label="Cup and base temperatures in degrees Celsius over recent seconds"></canvas>
+<button type="button" id="download" disabled>Download CSV</button>
+</section>
+<section><h2>Control graphs</h2>
+<div class="chart-key"><strong class="cup">Estimated cup</strong><strong class="target">Cup target (dashed)</strong></div>
+<canvas id="cup-loop" role="img" aria-label="Estimated cup feedback and cup target in degrees Celsius"></canvas>
+<div class="chart-key"><strong class="base">Measured base</strong><strong class="target">Base target (dashed)</strong></div>
+<canvas id="base-loop" role="img" aria-label="Measured base feedback and base target in degrees Celsius"></canvas>
+<div class="chart-key"><strong class="pwm">PWM duty</strong><span>Positive heats · negative cools</span></div>
+<canvas id="pwm-plot" role="img" aria-label="Signed PWM duty as a percentage"></canvas>
+</section>
+<section><h2>Heat gained by the water</h2>
+<fieldset><legend>Power comparison</legend>
+<label>Water mass (g)<input id="mass" type="number" min="0" step="any" placeholder="e.g. 250"></label>
+<label>Average PSU output (W)<input id="psu" type="number" min="0" step="any" placeholder="Measured over the same minute"></label></fieldset>
+<strong id="thermal"></strong><p id="comparison"></p>
+</section>
+<section><h2>Control loops</h2><p>Settings apply on the next control cycle and reset to defaults after reboot.</p>
+<form id="tuning">
+<label>Operating mode<select id="mode"><option value="0">Heating</option><option value="1">Cooling</option></select></label>
+<fieldset><legend>Estimated cup → base target</legend>
+<label>Proportional gain<input type="number" step="any" min="0" max="40" required></label>
+<label>Integral gain<input type="number" step="any" min="0" max="2" required></label></fieldset>
+<fieldset><legend>Base → Peltier duty</legend>
+<label>Proportional gain<input type="number" step="any" min="0" max="80" required></label>
+<label>Integral gain<input type="number" step="any" min="0" max="2" required></label></fieldset>
+<fieldset><legend>Base temperature limits</legend>
+<label>Shut off at (°C)<input id="off" type="number" step="0.1" min="0.1" max="95" required></label>
+<label>Resume below (°C)<input id="restart" type="number" step="0.1" min="0" max="94.9" required></label></fieldset>
+<p>Estimated cup = base × multiplier + offset. Calibrate with the cup probe in place, then review and apply.</p>
+<fieldset><legend>Heating</legend>
+<label>Estimated cup target (°C)<input type="number" min="0" max="85" step="any" required></label>
+<label>Base multiplier<input id="heat-slope" type="number" min="0.1" max="3" step="any" required></label>
+<label>Offset (°C)<input id="heat-offset" type="number" min="-60" max="60" step="any" required></label>
+<button type="button" data-fit="heat">Calibrate heating</button></fieldset>
+<fieldset><legend>Cooling</legend>
+<label>Estimated cup target (°C)<input type="number" min="0" max="85" step="any" required></label>
+<label>Base multiplier<input id="cool-slope" type="number" min="0.1" max="3" step="any" required></label>
+<label>Offset (°C)<input id="cool-offset" type="number" min="-60" max="60" step="any" required></label>
+<button type="button" data-fit="cool">Calibrate cooling</button></fieldset>
+<button id="apply" disabled>Apply settings</button><output></output></form></section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const form = el('tuning'), fields = Array.from(form.querySelectorAll('input'));
+const button = el('apply'), message = form.querySelector('output');
+const powerSwitch = el('power-switch'), powerMessage = el('power-message');
+let enabled = false, connected = false, changingPower = false, powerRevision = 0;
+fields.push(el('mode'));
+let samples = [], editing = false, saving = false;
+let activeProfile;
+function showThermalPower() {
+  const result = el('thermal'), comparison = el('comparison');
+  comparison.textContent = '';
+  const mass = el('mass').valueAsNumber, watts = el('psu').valueAsNumber;
+  if (!(mass > 0)) { result.textContent = 'Enter the mass of the water in the cup.'; return; }
+  const last = samples[samples.length - 1];
+  if (!last || !activeProfile) { result.textContent = 'Waiting for temperature readings.'; return; }
+  const measured = Number.isFinite(last[1]);
+  const index = measured ? 1 : 2;
+  const window = [];
+  for (let i = samples.length - 1; i >= 0; --i) {
+    const s = samples[i];
+    if (last[0] - s[0] > 60 || s[5] !== last[5] || !Number.isFinite(s[index]) ||
+        (i < samples.length - 1 && samples[i+1][0] - s[0] > 5)) break;
+    window.push(s);
+  }
+  const span = window.length ? last[0] - window[window.length-1][0] : 0;
+  if (span < 30) { result.textContent = 'Collecting at least 30 seconds in this mode…'; return; }
+  const meanTime = window.reduce((sum,s) => sum + s[0], 0) / window.length;
+  const meanTemp = window.reduce((sum,s) => sum + s[index], 0) / window.length;
+  let covariance = 0, variance = 0;
+  for (const s of window) {
+    covariance += (s[0] - meanTime) * (s[index] - meanTemp);
+    variance += (s[0] - meanTime) ** 2;
+  }
+  // Temperature slope in °C/s. The offset cancels when taking differences.
+  const rate = covariance / variance * (measured ? 1 : activeProfile[1]);
+  const netWatts = mass * 4.184 * rate;
+  const source = measured ? 'cup probe' : 'base-derived cup estimate';
+  result.textContent = Math.abs(netWatts).toFixed(1) + ' W ' +
+    (netWatts < 0 ? 'lost by' : 'gained by') + ' the water · ' + source + ' · ' + span + ' s';
+  if (watts > 0) {
+    const useful = last[5] ? -netWatts : netWatts;
+    comparison.textContent = (last[5] ? 'Net water cooling / PSU output: ' : 'Net water heating / PSU output: ') +
+      (100 * useful / watts).toFixed(1) + '%';
+  }
+}
+el('mass').oninput = el('psu').oninput = showThermalPower;
+let bootTimeMs = 0;
+el('download').onclick = () => {
+  const rows = ['timestamp_utc,probe_1_cup_c,probe_2_base_c'];
+  for (const [seconds, cup, base] of samples) {
+    const timestamp = new Date(bootTimeMs + seconds * 1000).toISOString();
+    rows.push([timestamp, cup, base].join(','));
+  }
+  const file = new Blob([rows.join('\r\n') + '\r\n'], {type:'text/csv;charset=utf-8'});
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(file);
+  link.download = 'cup-warmer-' + new Date().toISOString().replace(/:/g, '-') + '.csv';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+function draw() {
+  const end = samples[samples.length - 1]?.[0] ?? 0;
+  const windowSeconds = Number(el('graph-window').value);
+  const span = windowSeconds || Math.max(10, end - (samples[0]?.[0] ?? end));
+  const visible = samples.filter(s => s[0] >= end - span);
+  drawChart(el('plot'), visible, end, span, '°C', [[1,'#006b67'],[2,'#ab4a14']]);
+  drawChart(el('cup-loop'), visible, end, span, '°C', [[6,'#006b67'],[7,'#475569',true]]);
+  drawChart(el('base-loop'), visible, end, span, '°C', [[2,'#ab4a14'],[8,'#475569',true]]);
+  drawChart(el('pwm-plot'), visible, end, span, '%', [[3,'#7042a3']]);
+}
+el('graph-window').onchange = draw;
+function drawChart(canvas, visible, end, span, unit, series) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, scale = devicePixelRatio || 1;
+  canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext('2d'); ctx.scale(scale, scale);
+  ctx.font = '12px system-ui'; ctx.fillStyle = '#50635b';
+  const values = visible.flatMap(s => series.map(([index]) => s[index])).filter(Number.isFinite);
+  if (!values.length) { ctx.fillText('Waiting for samples', 10, 25); return; }
+  const min = Math.min(...values), max = Math.max(...values);
+  const padding = Math.max(unit === '%' ? 1 : 0.1, (max - min) * 0.08);
+  const roughStep = (max - min + 2 * padding) / 5;
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const step = magnitude * [1, 2, 5, 10].find(n => n * magnitude >= roughStep);
+  const firstTick = Math.floor((min - padding) / step);
+  const lastTick = Math.ceil((max + padding) / step);
+  const low = firstTick * step, high = lastTick * step;
+  const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+  const left = 50;
+  const x = t => w - 10 - (end - t) / span * (w - left - 10);
+  const y = v => h - 28 - (v - low) / (high - low) * (h - 52);
+  ctx.fillText(unit, 4, 12);
+  for (let tick = firstTick; tick <= lastTick; ++tick) {
+    const value = tick * step;
+    ctx.fillText(value.toFixed(decimals), 4, y(value) + 4);
+    ctx.strokeStyle = tick === 0 ? '#87958e' : '#d9dfd7';
+    ctx.beginPath();
+    ctx.moveTo(left, y(value)); ctx.lineTo(w - 10, y(value)); ctx.stroke();
+  }
+  ctx.fillText(span + ' s ago', left, h - 4); ctx.textAlign = 'right'; ctx.fillText('Latest', w - 10, h - 4);
+  for (const [index, color, dashed] of series) {
+    ctx.setLineDash(dashed ? [5, 4] : []);
+    ctx.strokeStyle = ctx.fillStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    let previous;
+    for (const s of visible) {
+      if (!Number.isFinite(s[index])) { previous = undefined; continue; }
+      const px = x(s[0]), py = y(s[index]);
+      if (previous && s[0] - previous[0] <= 5) {
+        if (unit === '%' || dashed) ctx.lineTo(px, y(previous[index]));
+        ctx.lineTo(px, py);
+      } else {
+        ctx.moveTo(px, py);
+        ctx.fillRect(px - 1, py - 1, 2, 2);
+      }
+      previous = s;
+    }
+    ctx.stroke();
+  }
+}
+async function poll() {
+  const revision = powerRevision;
+  try {
+    const r = await fetch('/status', {cache:'no-store'});
+    if (!r.ok) throw Error();
+    const data = await r.json();
+    bootTimeMs = (Math.floor(Date.now() / 1000) - data.uptime_s) * 1000;
+    samples = data.samples; draw();
+    el('download').disabled = samples.length === 0;
+    const s = samples[samples.length - 1];
+    const temp = v => v == null ? '—' : v.toFixed(1) + ' °C';
+    el('cup').textContent = temp(s?.[1]); el('base').textContent = temp(s?.[2]);
+    const profile = s?.[5] ? data.cool : data.heat;
+    activeProfile = profile;
+    showThermalPower();
+    el('estimate').textContent = temp(s?.[6]);
+    if (!changingPower && revision === powerRevision) {
+      enabled = Boolean(data.enabled);
+      powerSwitch.textContent = enabled ? 'Turn off' : 'Turn on';
+    }
+    el('heater').textContent = !enabled ? (s?.[3] ? 'Turning off…' : 'Off') :
+      !s ? 'Waiting for probes' : s[2] === null ? 'Base fault · output off' :
+      s[4] ? 'Temperature trip · output off' : (s[5] ? 'Cooling ' : 'Heating ') + Math.abs(s[3]) + '%';
+    el('power').textContent = s
+      ? 'Estimated Peltier draw: ' + (47 * Math.abs(s[3]) / 100).toFixed(1) + ' W (assuming 47 W at full duty)'
+      : '';
+    if (!editing) {
+      const settings = [...data.gains, data.base_off_c, data.base_restart_c, ...data.heat, ...data.cool, data.cooling];
+      fields.forEach((f,i) => f.value = Number(settings[i].toPrecision(7)));
+    }
+    connected = true;
+    button.disabled = saving; el('connection').textContent = 'Live';
+  } catch {
+    connected = false;
+    el('connection').textContent = 'Disconnected · retrying';
+    button.disabled = true;
+  }
+  powerSwitch.disabled = !connected || changingPower;
+  setTimeout(poll, 1500);
+}
+powerSwitch.onclick = async () => {
+  const requested = !enabled;
+  changingPower = true;
+  ++powerRevision;
+  powerSwitch.disabled = true;
+  powerMessage.textContent = '';
+  try {
+    const response = await fetch('/power', {
+      method: 'POST', headers: {'X-Cup-Warmer':'1'}, body: requested ? '1' : '0'
+    });
+    if (!response.ok) throw Error();
+    enabled = requested;
+    powerSwitch.textContent = enabled ? 'Turn off' : 'Turn on';
+    powerMessage.textContent = enabled ? 'On requested' : 'Off requested';
+  } catch {
+    connected = false;
+    powerMessage.textContent = 'Could not confirm power change. Waiting for status.';
+  } finally {
+    ++powerRevision;
+    changingPower = false;
+    powerSwitch.disabled = !connected;
+  }
+};
+function calibrate(key) {
+  const cooling = key === 'cool' ? 1 : 0;
+  const pairs = samples.filter(s => s[5] === cooling && !s[4] &&
+    Number.isFinite(s[1]) && Number.isFinite(s[2]));
+  if (pairs.length < 10) {
+    message.textContent = 'Need 10 paired readings in this mode to calibrate.'; return;
+  }
+  const mean = index => pairs.reduce((sum, s) => sum + s[index], 0) / pairs.length;
+  const cup = mean(1), base = mean(2);
+  const range = pairs.map(s => s[2]);
+  let fitSlope = Math.max(...range) - Math.min(...range) >= 2;
+  let slope = 1;
+  if (fitSlope) {
+    const covariance = pairs.reduce((sum, s) => sum + (s[2]-base)*(s[1]-cup), 0);
+    const variance = pairs.reduce((sum, s) => sum + (s[2]-base)**2, 0);
+    slope = covariance / variance;
+  }
+  let offset = cup - slope * base;
+  if (fitSlope && (slope < 0.1 || slope > 3 || Math.abs(offset) > 60)) {
+    fitSlope = false;
+    slope = 1;
+    offset = cup - base;
+  }
+  if (Math.abs(offset) > 60) {
+    message.textContent = 'Average cup-to-base difference exceeds 60 °C. Check the probe readings and retry.'; return;
+  }
+  const mse = pairs.reduce((sum, s) => sum + (s[1] - slope*s[2] - offset)**2, 0) / pairs.length;
+  el(key+'-slope').value = Number(slope.toFixed(5));
+  el(key+'-offset').value = Number(offset.toFixed(4));
+  editing = true;
+  message.textContent = (fitSlope ? 'Linear fit' : 'Offset-only fit') + ' from ' + pairs.length +
+    ' pairs, RMS error ' + Math.sqrt(mse).toFixed(2) + ' °C. Apply to use.';
+}
+form.querySelectorAll('[data-fit]').forEach(b => b.onclick = () => calibrate(b.dataset.fit));
+form.oninput = () => { editing = true; message.textContent = 'Unsaved changes'; };
+form.onsubmit = async event => {
+  event.preventDefault();
+  if (el('restart').valueAsNumber >= el('off').valueAsNumber) {
+    message.textContent = 'Restart must be below shutoff.'; return;
+  }
+  saving = true; button.disabled = true;
+  const body = fields.map(f => f.value).join(',');
+  try {
+    const r = await fetch('/tune', {method:'POST', headers:{'X-Cup-Warmer':'1'}, body});
+    if (!r.ok) throw Error();
+    editing = fields.map(f => f.value).join(',') !== body;
+    message.textContent = editing ? 'Unsaved changes' : 'Settings applied';
+  } catch { message.textContent = 'Could not confirm update'; }
+  finally { saving = false; button.disabled = false; }
+};
+window.addEventListener('resize', draw); poll();
+</script>
+</html>
