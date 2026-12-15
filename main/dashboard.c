@@ -15,13 +15,11 @@
 #define HISTORY_SIZE 180
 static const char *TAG = "dashboard";
 static control_settings_t settings = {
-    .cup_kp = 4,
-    .cup_ki = 0.2f,
     .base_kp = 8,
     .base_ki = 0.2f,
-    .base_off_c = 95,
+    .base_off_c = 88,
     .base_restart_c = 85,
-    .heat = {.target = 70, .slope = 1, .offset = -20},
+    .heat = {.target = BASE_TARGET_MAX_C, .slope = 1, .offset = -20},
     .cool = {.target = 15, .slope = 1, .offset = 20},
 };
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
@@ -50,6 +48,15 @@ void dashboard_sample(control_sample_t sample)
     portEXIT_CRITICAL(&lock);
 }
 
+bool dashboard_latest_sample(control_sample_t *sample)
+{
+    portENTER_CRITICAL(&lock);
+    bool available = count > 0;
+    if (available) *sample = history[(next + HISTORY_SIZE - 1) % HISTORY_SIZE].sample;
+    portEXIT_CRITICAL(&lock);
+    return available;
+}
+
 static esp_err_t page(httpd_req_t *req)
 {
     extern const char html[] asm("_binary_dashboard_html_start");
@@ -72,13 +79,16 @@ static esp_err_t status(httpd_req_t *req)
     memcpy(snapshot, history, sizeof(history));
     control_settings_t g = settings;
     portEXIT_CRITICAL(&lock);
+    const thermal_fit_t model = n ? snapshot[(first + n - 1) % HISTORY_SIZE].sample.thermal_fit :
+                                   (thermal_fit_t){0};
 
     char buf[768];
-    size_t used = snprintf(buf, sizeof(buf), "{\"uptime_s\":%lu,\"gains\":[%.9g,%.9g,%.9g,%.9g],\"base_off_c\":%.9g,\"base_restart_c\":%.9g,\"heat\":[%.9g,%.9g,%.9g],\"cool\":[%.9g,%.9g,%.9g],\"cooling\":%d,\"enabled\":%d,\"samples\":[",
+    size_t used = snprintf(buf, sizeof(buf), "{\"uptime_s\":%lu,\"gains\":[%.9g,%.9g],\"base_off_c\":%.9g,\"base_restart_c\":%.9g,\"heat\":[%.9g,%.9g,%.9g],\"cool\":[%.9g,%.9g,%.9g],\"cooling\":%d,\"enabled\":%d,\"thermal_model\":{\"contact\":%.9g,\"loss\":%.9g,\"ambient_c\":%.1f,\"windows\":%u,\"fitted\":%d},\"samples\":[",
                            (unsigned long)(esp_timer_get_time() / 1000000),
-                           g.cup_kp, g.cup_ki, g.base_kp, g.base_ki, g.base_off_c, g.base_restart_c,
+                           g.base_kp, g.base_ki, g.base_off_c, g.base_restart_c,
                            g.heat.target, g.heat.slope, g.heat.offset, g.cool.target, g.cool.slope, g.cool.offset,
-                           g.cooling, g.enabled);
+                           g.cooling, g.enabled,
+                           model.contact, model.loss, THERMAL_AMBIENT_C, model.windows, model.fitted);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     for (unsigned i = 0; i < n; ++i) {
@@ -94,9 +104,9 @@ static esp_err_t status(httpd_req_t *req)
         format_temperature(base, s->base);
         format_temperature(estimated_cup, s->estimated_cup);
         format_temperature(base_target, s->base_target);
-        used += snprintf(buf + used, sizeof(buf) - used, "%s[%lu,%s,%s,%d,%d,%d,%s,%.2f,%s]",
+        used += snprintf(buf + used, sizeof(buf) - used, "%s[%lu,%s,%s,%d,%d,%d,%s,%s]",
                          sep, (unsigned long)entry->seconds, cup, base, s->duty, s->tripped,
-                         s->cooling, estimated_cup, s->cup_target, base_target);
+                         s->cooling, estimated_cup, base_target);
     }
     if (httpd_resp_send_chunk(req, buf, used) != ESP_OK ||
         httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
@@ -117,48 +127,33 @@ static esp_err_t tune(httpd_req_t *req)
         received += bytes;
     }
     body[received] = 0;
-    float values[13];
-    const float max[] = {40, 2, 80, 2, 95, 95, 85, 3, 60, 85, 3, 60, 1};
-    const float min[] = {0, 0, 0, 0, 0, 0, 0, 0.1f, -60, 0, 0.1f, -60, 0};
+    // This endpoint accepts base targets only. Reject stale cup-target forms.
+    const float max[] = {80, 2, 90, 90, BASE_TARGET_MAX_C, 3, 60, BASE_TARGET_MAX_C, 3, 60, 1};
+    const float min[] = {0, 0, 0.1f, 0, 0, 0.1f, -60, 0, 0.1f, -60, 0};
+    enum { FIELD_COUNT = sizeof(max) / sizeof(max[0]) };
+    float values[FIELD_COUNT];
     char *cursor = body;
-    unsigned n = 0;
-    while (n < 13) {
+    for (unsigned i = 0; i < FIELD_COUNT; ++i) {
         char *end;
         float value = strtof(cursor, &end);
-        if (end == cursor || !isfinite(value) || value < min[n] || value > max[n]) {
-            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid control setting");
+        if (end == cursor || !isfinite(value) || value < min[i] || value > max[i] ||
+            (i + 1 == FIELD_COUNT ? end != body + received : *end != ',')) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid base control settings");
         }
-        values[n++] = value;
-        if (end == body + received) break;
-        if (*end != ',' || n == 13) {
-            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid setting format");
-        }
+        values[i] = value;
         cursor = end + 1;
     }
-    // Older dashboards submit only the four PI gains.
-    if (n != 4 && n != 6 && n != 13) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete settings");
-    }
-    if (n >= 6 && values[5] >= values[4]) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Restart must be below shutoff");
-    }
-    if (n == 13 && values[12] != 0 && values[12] != 1) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown mode");
+    if (values[3] >= values[2] || (values[10] != 0 && values[10] != 1)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid restart temperature or mode");
     }
     portENTER_CRITICAL(&lock);
-    if (n == 13) {
-        settings.heat = (mode_settings_t){values[6], values[7], values[8]};
-        settings.cool = (mode_settings_t){values[9], values[10], values[11]};
-        settings.cooling = values[12] == 1;
-    }
-    settings.cup_kp = values[0];
-    settings.cup_ki = values[1];
-    settings.base_kp = values[2];
-    settings.base_ki = values[3];
-    if (n >= 6) {
-        settings.base_off_c = values[4];
-        settings.base_restart_c = values[5];
-    }
+    settings.base_kp = values[0];
+    settings.base_ki = values[1];
+    settings.base_off_c = values[2];
+    settings.base_restart_c = values[3];
+    settings.heat = (mode_settings_t){values[4], values[5], values[6]};
+    settings.cool = (mode_settings_t){values[7], values[8], values[9]};
+    settings.cooling = values[10] == 1;
     portEXIT_CRITICAL(&lock);
     return httpd_resp_sendstr(req, "OK");
 }

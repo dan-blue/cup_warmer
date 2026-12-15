@@ -18,39 +18,48 @@ Keep them out of shared `sdkconfig.defaults` when using `save-defconfig`.
 The dashboard graphs the 180 most recent pairs of cup and base temperatures.
 Select **Download CSV** below the graph to save those samples in chronological
 order. Each row contains an approximate UTC timestamp based on the browser's
-clock and ESP uptime, the cup temperature (probe 1), and the base temperature
-(probe 2), both in °C. Failed readings leave the temperature columns blank.
+clock and ESP uptime, the cup and base temperatures in °C, and signed PWM duty
+in percent. Positive duty heats, negative duty cools, and 0 means output off.
+Failed readings leave the corresponding temperature cells blank.
 Missing readings appear as gaps. Use **Turn on** or **Turn off** below the
 graph to control the Peltier independently of the selected mode. The ESP
 starts with output off after each reboot. Temperature logging continues
 while the output is off. Heating and cooling use the base probe for
-feedback. The optional cup probe supplies a comparison reading and calibration
-data. Removing it leaves base control active. The controller stops both modes
-on a base probe failure or raw base temperature at or above the shutoff limit
-(default 95 °C), and requires a valid base reading below the restart limit
-(default 85 °C) to resume.
+feedback. The optional cup probe provides data for comparisons, logging and
+the displayed thermal model. The base probe alone determines PWM.
+Both modes stop on a base probe failure or when the raw base reaches the
+shutoff limit (default 88 °C, maximum 90 °C). To resume, the base must read
+below the restart limit (default 85 °C).
 
-Select **Heating** or **Cooling**, enter the target estimated cup temperature
+Select **Heating** or **Cooling**, enter the base temperature target
 for that mode and select **Apply settings**. Heating drives the Peltier forward;
 cooling reverses polarity after one idle control interval on a mode switch.
-The two PI loops regulate the estimated cup and the raw base. The base target
-is limited to 0–85 °C. The dashboard shows the signed drive direction as a
+A single PI loop regulates the plate temperature. The base target
+is capped at 85 °C or 1 °C below the shutoff setting, whichever is lower.
+The dashboard shows the signed drive direction as a
 mode and a duty percentage. Power is an estimate based on duty magnitude.
 
-Each mode has its own calibration: estimated cup °C = base °C × multiplier +
-offset °C. With multiplier 1, enter the observed cup-minus-base difference
+Each mode independently fits the cup's temperature change from paired probe
+readings. The model learns plate-to-cup transfer and a nonlinear room-loss
+term. The dashboard displays the fitted equation, the measured cup-minus-base
+difference and the prediction error. Room temperature is assumed to be 22 °C.
+A fit needs at least six 30-second paired intervals with enough variation to
+distinguish the two effects. While the cup probe is present, its reading also
+corrects the estimate gradually. The fitted model keeps predicting if the probe
+is unplugged. Learning is stored in RAM and starts over on reboot.
+
+Until a fit is available, the estimate approaches base °C × multiplier +
+offset °C with a two-minute time constant.
+With multiplier 1, enter the observed cup-minus-base difference
 for a manual offset. Alternatively, attach the cup probe and run the selected
 mode with a representative mug and fill level. **Calibrate heating/cooling**
 uses valid, untripped pairs for that mode in the 180-sample graph window.
-It needs 10 pairs. It fits a straight line across at least 2 °C of base
-variation and uses the average difference when the line falls outside the
-allowed calibration range or the base varies less. Review its RMS error and compare the estimate
-against fresh cup readings before relying on it; thermal lag can change the
-relationship during warm-up or cooldown. **Apply settings** activates the fit.
-Settings reset at boot to heating, targets of 70 °C (heat) and 15 °C (cool),
-multipliers of 1 and offsets of −20 °C for heating and +20 °C for cooling.
-With those offsets, the 0–85 °C base target limits correspond to an estimated
-cup target ceiling of 65 °C in heating and a floor of 20 °C in cooling.
+It requires two continuous minutes at the same target and mode, with both
+temperatures varying by at most 0.75 °C. It sets the multiplier to 1 and
+uses the mean cup-minus-base difference as the offset. Apply settings to
+activate it. The default base targets are 85 °C for heating and 15 °C for
+cooling. The estimated cup offsets default to −20 °C and +20 °C respectively.
+Settings reset on reboot.
 
 Under **Heat gained by the water**, enter the mass of the water in grams.
 The dashboard fits temperature against time over the latest 30–60 seconds
@@ -62,19 +71,21 @@ tracks energy stored in or removed from the water; heat absorbed by the mug
 and heat exchanged with the room also affect the result. At steady temperature
 net water power approaches zero even while the Peltier consumes power.
 
-## Original alarm clock display demo
+## E-paper status display
 
-The following notes describe the earlier display firmware and its wiring.
+The Waveshare 2.13-inch black-and-white e-Paper HAT **V4** shows the measured
+base temperature in large digits beside the base target. **CUP PROBE** shows
+the optional probe reading. With that probe disconnected, **CUP EST** shows
+the model estimate when available. Only the base reading controls output.
+The header pairs heating or cooling mode with the output state. The bottom
+bar shows PWM duty as a percentage of full drive.
+The first control sample triggers a full refresh. Later changes appear after
+a minimum three-minute interval between refreshes, with a daily refresh if the
+values stay constant. The panel sleeps between updates. The web dashboard
+continues to show live readings.
 
-ESP-IDF demo firmware for an ESP32-C6 development board and the Waveshare
-2.13-inch e-Paper HAT **V4**, black/white, 250 x 122 pixels (ASIN B07P9T64BK).
-Tested by building with ESP-IDF v6.1; physical display operation still needs
-verification on the connected board.
-
-At boot, the display performs one full refresh showing **ALARM CLOCK**, a large
-static **07:30**, and **DEMO READY**. This is a display test, not a running clock.
-The panel then enters deep sleep and retains the image. Press the ESP32 RESET
-button to rerun the demo. Brief flashing during the full refresh is normal.
+The display firmware uses the 1500 KiB factory app partition. Use the full
+`./flash.sh` command to update the partition table along with the firmware.
 
 ## Wiring (4-wire SPI)
 
@@ -144,10 +155,9 @@ Commit intentional shared settings in `sdkconfig.defaults`. Generated local
 `sdkconfig`, build output, and downloaded managed components are ignored. Commit
 `dependencies.lock` if managed dependencies are added later.
 
-`main/main.c` runs the demo, `main/epaper.c` handles the panel, and
-`main/demo_image.c` draws a landscape image into the 4,000-byte portrait RAM
-buffer (including row padding). The image uses an embedded bitmap alphabet and
-seven-segment digits, with no downloaded dependencies.
+`main/status_display.c` reads the latest control sample in a separate task.
+`main/epaper.c` drives the panel, and `main/demo_image.c` draws the landscape
+status image into the 4,000-byte portrait buffer, including row padding.
 
 Display register sequence: [Waveshare V4 reference driver](https://github.com/waveshareteam/e-Paper/blob/master/RaspberryPi_JetsonNano/c/lib/e-Paper/EPD_2in13_V4.c).
 Its license is preserved in `THIRD_PARTY_NOTICES.md`.
